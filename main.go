@@ -14,6 +14,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"html"
@@ -24,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,6 +46,12 @@ import (
 	"github.com/prometheus/blackbox_exporter/config"
 	"github.com/prometheus/blackbox_exporter/prober"
 )
+
+// shutdownTimeout bounds how long in-flight requests are drained on SIGINT or
+// SIGTERM. It matches the default Kubernetes termination grace period, after
+// which the process is killed anyway, and covers the default Prometheus scrape
+// timeout of 10s.
+const shutdownTimeout = 30 * time.Second
 
 var (
 	sc = config.NewSafeConfig(prometheus.DefaultRegisterer)
@@ -169,7 +177,6 @@ func run() int {
 				}
 				logger.Info("Reloaded config file")
 			}
-
 		}
 	}()
 
@@ -200,7 +207,7 @@ func run() int {
 			}
 		})
 	http.Handle(path.Join(*routePrefix, "/metrics"), promhttp.Handler())
-	http.HandleFunc(path.Join(*routePrefix, "/-/healthy"), func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc(path.Join(*routePrefix, "/-/healthy"), func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("Healthy"))
 	})
@@ -210,7 +217,7 @@ func run() int {
 		sc.Unlock()
 		prober.Handler(w, r, conf, logger, rh, *timeoutOffset, nil, moduleUnknownCounter, scrapeLoggerConfig)
 	})
-	http.HandleFunc(*routePrefix, func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc(*routePrefix, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		w.Write([]byte(`<html>
     <head><title>Blackbox Exporter</title></head>
@@ -225,14 +232,14 @@ func run() int {
 
 		results := rh.List()
 
-		for i := len(results) - 1; i >= 0; i-- {
-			r := results[i]
+		for _, v := range slices.Backward(results) {
+			r := v
 			success := "Success"
 			if !r.Success {
 				success = "<strong>Failure</strong>"
 			}
 			fmt.Fprintf(w, "<tr><td>%s</td><td>%s</td><td>%s</td><td><a href='logs?id=%d'>Logs</a></td></td>",
-				html.EscapeString(r.ModuleName), html.EscapeString(r.Target), success, r.Id)
+				html.EscapeString(r.ModuleName), html.EscapeString(r.Target), success, r.ID)
 		}
 
 		w.Write([]byte(`</table></body>
@@ -266,7 +273,7 @@ func run() int {
 				return
 			}
 		} else {
-			result = rh.GetById(id)
+			result = rh.GetByID(id)
 			if result == nil {
 				http.Error(w, "Probe id not found", http.StatusNotFound)
 				return
@@ -277,7 +284,7 @@ func run() int {
 		w.Write([]byte(result.DebugOutput))
 	})
 
-	http.HandleFunc(path.Join(*routePrefix, "/config"), func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc(path.Join(*routePrefix, "/config"), func(w http.ResponseWriter, _ *http.Request) {
 		sc.RLock()
 		c, err := yaml.Marshal(sc.C)
 		sc.RUnlock()
@@ -296,7 +303,9 @@ func run() int {
 	signal.Notify(term, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
-		if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil {
+		// srv.Shutdown below makes ListenAndServe return http.ErrServerClosed,
+		// which is part of a graceful shutdown and not a failure.
+		if err := web.ListenAndServe(srv, toolkitFlags, logger); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("Error starting HTTP server", "err", err)
 			close(srvc)
 		}
@@ -304,14 +313,22 @@ func run() int {
 
 	for {
 		select {
-		case <-term:
-			logger.Info("Received SIGTERM, exiting gracefully...")
+		case sig := <-term:
+			logger.Info("Received an OS signal, exiting gracefully...", "signal", sig.String())
+			// Restore the default signal behaviour, so that a second signal
+			// kills the process instead of waiting for in-flight probes.
+			signal.Stop(term)
+			ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				logger.Warn("Graceful shutdown did not complete, closing remaining connections", "err", err)
+				srv.Close()
+			}
 			return 0
 		case <-srvc:
 			return 1
 		}
 	}
-
 }
 
 func startsOrEndsWithQuote(s string) bool {
