@@ -1,0 +1,11 @@
+# approval == this is a good idea /approve
+approvers:
+  - yati1998
+  - Nikhil-Ladha
+  - iamniting
+  
+# review == this code is good /lgtm
+reviewers:
+  - yati1998
+  - Nikhil-Ladha
+  - iamniting
